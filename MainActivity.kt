@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -27,16 +30,27 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 
 class MainActivity : ComponentActivity() {
     private lateinit var web: WebView
     private lateinit var progress: ProgressBar
     private lateinit var errorPanel: View
+    private lateinit var challengePanel: View
+    private val challenge = ChallengeScreen(::setChallengeVisible)
+    private val revealChallenge = Runnable { challenge.reveal() }
     private val iconLayoutScript by lazy {
         resources.openRawResource(R.raw.icon_layout).bufferedReader().use { it.readText() }
     }
+    private val liveUpdatesScript by lazy {
+        resources.openRawResource(R.raw.live_updates).bufferedReader().use { it.readText() }
+    }
     private var popup: WebView? = null
     private var failedUrl: String? = null
+    private var retryOnConnection = false
+    private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var pendingFiles: ValueCallback<Array<Uri>>? = null
     private val historyBack = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -71,6 +85,8 @@ class MainActivity : ComponentActivity() {
         web = findViewById(R.id.web)
         progress = findViewById(R.id.progress)
         errorPanel = findViewById(R.id.error_panel)
+        challengePanel = findViewById(R.id.challenge_loading)
+        findViewById<View>(R.id.show_challenge).setOnClickListener { challenge.reveal() }
         onBackPressedDispatcher.addCallback(this, historyBack)
         findViewById<View>(R.id.retry).setOnClickListener { reload() }
         findViewById<View>(R.id.more).setOnClickListener { showMenu(it) }
@@ -90,6 +106,9 @@ class MainActivity : ComponentActivity() {
         web.setBackgroundColor(getColor(R.color.surface))
         web.webViewClient = SiteNavigation()
         web.webChromeClient = SiteChrome()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(web, liveUpdatesScript, setOf("https://$HOST"))
+        }
 
         val session = savedInstanceState?.getBundle(WEB_STATE)
         val retryUrl = savedInstanceState?.getString(FAILED_URL)
@@ -124,6 +143,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reload() {
+        retryOnConnection = false
         val retryUrl = failedUrl
         if (retryUrl != null) web.loadUrl(retryUrl) else web.reload()
     }
@@ -152,7 +172,32 @@ class MainActivity : ComponentActivity() {
         historyBack.isEnabled = web.canGoBack()
     }
 
-    private fun showLoadError(uri: Uri) {
+    private fun setChallengeVisible(visible: Boolean) {
+        challengePanel.removeCallbacks(revealChallenge)
+        challengePanel.visibility = if (visible) View.VISIBLE else View.GONE
+        web.importantForAccessibility = if (visible) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        if (visible) {
+            if (web.hasFocus()) findViewById<View>(R.id.show_challenge).requestFocus()
+            challengePanel.postDelayed(revealChallenge, CHALLENGE_WAIT_MS)
+        }
+    }
+
+    private fun prepareSiteDocument(view: WebView, url: String?) {
+        if (failedUrl != null || url == null || !isSite(Uri.parse(url))) return
+        val documentNavigation = challenge.navigation
+        view.evaluateJavascript(iconLayoutScript) { ready ->
+            if (ready == "true" && documentNavigation == challenge.navigation) {
+                challenge.siteReady(documentNavigation)
+                // Also cover restored documents and WebViews without document-start injection.
+                view.evaluateJavascript(liveUpdatesScript, null)
+            }
+        }
+    }
+
+    private fun showLoadError(uri: Uri, connectionError: Boolean = false) {
+        retryOnConnection = connectionError
+        challenge.clear()
         failedUrl = if (isSite(uri)) uri.toString() else HOME
         web.visibility = View.INVISIBLE
         errorPanel.visibility = View.VISIBLE
@@ -172,26 +217,39 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+            challenge.navigationStarted()
+            if (url == null || !isSite(Uri.parse(url))) challenge.clear()
             failedUrl = null
+            retryOnConnection = false
             errorPanel.visibility = View.GONE
             web.visibility = View.VISIBLE
             updateHistory()
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) = updateHistory()
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            if (challenge.active) prepareSiteDocument(view, url)
+        }
+
         override fun onPageFinished(view: WebView, url: String?) {
-            if (failedUrl == null && url != null && isSite(Uri.parse(url))) {
-                view.evaluateJavascript(iconLayoutScript, null)
-            }
+            prepareSiteDocument(view, url)
             updateHistory()
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-            if (request.isForMainFrame) showLoadError(request.url)
+            if (request.isForMainFrame) {
+                val connectionError = error.errorCode in setOf(ERROR_HOST_LOOKUP, ERROR_CONNECT, ERROR_TIMEOUT, ERROR_IO)
+                showLoadError(request.url, connectionError)
+            }
         }
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-            if (request.isForMainFrame && response.statusCode >= 500) showLoadError(request.url)
+            if (!request.isForMainFrame) return
+            if (isSite(request.url) && isChallengeResponse(response.responseHeaders)) {
+                challenge.detected()
+            } else if (response.statusCode >= 500) {
+                showLoadError(request.url)
+            }
         }
     }
 
@@ -268,7 +326,50 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    override fun onStart() {
+        super.onStart()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var usableNetwork: Network? = null
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                runOnUiThread {
+                    if (networkCallback !== this || connectivity.activeNetwork != network) return@runOnUiThread
+                    if (!online) {
+                        usableNetwork = null
+                    } else if (usableNetwork != network) {
+                        usableNetwork = network
+                        if (retryOnConnection && failedUrl != null) reload()
+                        else dispatchLiveEvent("margy-network-ready")
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                runOnUiThread { if (usableNetwork == network) usableNetwork = null }
+            }
+        }
+        networkCallback = callback
+        connectivity.registerDefaultNetworkCallback(callback)
+    }
+
+    override fun onStop() {
+        networkCallback?.let(connectivity::unregisterNetworkCallback)
+        networkCallback = null
+        super.onStop()
+    }
+
+    private fun dispatchLiveEvent(name: String, active: Boolean = true) {
+        if (failedUrl != null || !isSite(Uri.parse(web.url ?: return))) return
+        web.evaluateJavascript(
+            "if (location.origin === 'https://$HOST' && window.__margyLiveInstalled) " +
+                "window.dispatchEvent(new CustomEvent('$name', {detail: $active}))",
+            null
+        )
+    }
+
     override fun onPause() {
+        dispatchLiveEvent("margy-foreground", false)
         web.onPause()
         CookieManager.getInstance().flush()
         super.onPause()
@@ -277,11 +378,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         web.onResume()
+        dispatchLiveEvent("margy-foreground")
     }
 
     override fun onDestroy() {
         pendingFiles?.onReceiveValue(null)
         pendingFiles = null
+        challenge.clear()
         closePopup()
         (web.parent as? android.view.ViewGroup)?.removeView(web)
         web.destroy()
@@ -291,6 +394,7 @@ class MainActivity : ComponentActivity() {
     private companion object {
         const val HOST = "chat.narez.xyz"
         const val HOME = "https://$HOST/"
+        const val CHALLENGE_WAIT_MS = 8_000L
         const val WEB_STATE = "web_state"
         const val FAILED_URL = "failed_url"
     }

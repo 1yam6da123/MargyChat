@@ -1,6 +1,7 @@
 (() => {
-    if (location.origin !== "https://chat.narez.xyz" ||
-        document.getElementById("margy-android-icon-layout")) return;
+    // The Android shell can reveal the chat as soon as its own document is displayed.
+    if (location.origin !== "https://chat.narez.xyz" || !document.getElementById("app")) return false;
+    if (document.getElementById("margy-android-icon-layout")) return true;
 
     const style = document.createElement("style");
     style.id = "margy-android-icon-layout";
@@ -23,4 +24,5 @@
         }
     `;
     document.head.appendChild(style);
+    return true;
 })();
