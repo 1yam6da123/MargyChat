@@ -32,6 +32,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var web: WebView
     private lateinit var progress: ProgressBar
     private lateinit var errorPanel: View
+    private val iconLayoutScript by lazy {
+        resources.openRawResource(R.raw.icon_layout).bufferedReader().use { it.readText() }
+    }
     private var popup: WebView? = null
     private var failedUrl: String? = null
     private var pendingFiles: ValueCallback<Array<Uri>>? = null
@@ -176,7 +179,12 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) = updateHistory()
-        override fun onPageFinished(view: WebView, url: String?) = updateHistory()
+        override fun onPageFinished(view: WebView, url: String?) {
+            if (failedUrl == null && url != null && isSite(Uri.parse(url))) {
+                view.evaluateJavascript(iconLayoutScript, null)
+            }
+            updateHistory()
+        }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
             if (request.isForMainFrame) showLoadError(request.url)
